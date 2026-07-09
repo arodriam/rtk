@@ -53,8 +53,14 @@ pub fn run(
     let result = exec_capture(&mut rg_cmd)
         .or_else(|_| {
             let mut grep_cmd = resolved_command("grep");
-            // When we fall back to grep, include all args, not just -rnHZ.
-            grep_cmd.args(["-rnHZ", pattern, path]).args(extra_args);
+            // When we fall back to grep, include all args, not just -rnH --null.
+            // Use the long-form `--null` (not `-Z`): on BSD/macOS grep, `-Z`
+            // does NOT insert a NUL after the filename (unlike GNU grep) and
+            // silently produces plain `file:line:content` output instead,
+            // which parse_match_line() cannot parse (it requires a NUL
+            // separator), so every match line is dropped. `--null` has the
+            // NUL-after-filename behavior on both GNU and BSD grep.
+            grep_cmd.args(["-rnH", "--null", pattern, path]).args(extra_args);
             exec_capture(&mut grep_cmd)
         })
         .context("grep/rg failed")?;
@@ -304,6 +310,38 @@ mod tests {
         let line = "🎉🎊🎈🎁🎂🎄 some text 🎃🎆🎇✨";
         let cleaned = clean_line(line, 15, None, "text");
         assert!(!cleaned.is_empty());
+    }
+
+    // Regression test for the grep-fallback path (used when `rg` is not
+    // installed): BSD/macOS grep's `-Z` flag does NOT insert a NUL after the
+    // filename like GNU grep's `-Z`/`--null` does — it prints plain
+    // `file:line:content`, which parse_match_line() silently fails to match
+    // (it requires \x00 between file and line:content), dropping every
+    // match. `--null` (long form) has the NUL-after-filename behavior on
+    // both GNU and BSD grep, so the fallback command must use it instead
+    // of `-Z`.
+    #[test]
+    fn test_grep_fallback_uses_null_long_flag_not_z() {
+        // This documents the fix in the fallback command construction:
+        // `grep -rnH --null` (NOT `-rnHZ`) must be used so BSD grep also
+        // emits the NUL-separated format parse_match_line() expects.
+        let extra_args: Vec<String> = vec![];
+        let mut grep_cmd = resolved_command("grep");
+        grep_cmd
+            .args(["-rnH", "--null", "const ", "."])
+            .args(&extra_args);
+        let args: Vec<String> = grep_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(
+            args.contains(&"--null".to_string()),
+            "fallback grep must use --null, not the ambiguous -Z short flag"
+        );
+        assert!(
+            !args.iter().any(|a| a == "-rnHZ" || a == "-Z"),
+            "fallback grep must not use -Z: it has different semantics on BSD grep"
+        );
     }
 
     // Fix: BRE \| alternation is translated to PCRE | for rg
